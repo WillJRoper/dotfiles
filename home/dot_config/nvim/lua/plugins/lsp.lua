@@ -382,6 +382,26 @@ return {
           return
         end
 
+        -- Spell checking (codebook)
+        if client.name == 'codebook' then
+          local ns = vim.lsp.diagnostic.get_namespace(client.id)
+          map('<leader>zs', vim.lsp.buf.code_action, 'Spell: Suggestions')
+          map('<leader>zn', function()
+            vim.diagnostic.jump { count = 1, namespace = ns }
+          end, 'Spell: Next error')
+          map('<leader>zp', function()
+            vim.diagnostic.jump { count = -1, namespace = ns }
+          end, 'Spell: Previous error')
+          map('<leader>zl', function()
+            vim.diagnostic.setloclist { namespace = ns }
+          end, 'Spell: List errors')
+          map('<leader>zt', function()
+            local on = vim.diagnostic.is_enabled { ns_id = ns }
+            vim.diagnostic.enable(not on, { ns_id = ns })
+            vim.notify('Spell diagnostics ' .. (on and 'disabled' or 'enabled'))
+          end, 'Spell: Toggle diagnostics')
+        end
+
         -- Navigation
         map(
           'gd',
