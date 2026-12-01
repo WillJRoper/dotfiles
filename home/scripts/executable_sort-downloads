@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# Nightly ~/Downloads triage by Claude (run by launchd at midnight).
+# Usage: sort-downloads [--dry-run]
+# Logs: ~/Library/Logs/sort-downloads/YYYY-MM-DD.log
+set -euo pipefail
+
+export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+logdir="$HOME/Library/Logs/sort-downloads"
+mkdir -p "$HOME/Downloads/RemovalCandidates" "$logdir"
+
+prompt="$(cat "$HOME/.config/sort-downloads/prompt.md")"
+tools=(Read Glob Grep "Bash(ls *)" "Bash(file *)" "Bash(mdls *)" "Bash(stat *)"
+  "Bash(find *)" "Bash(du *)" "Bash(unzip -l *)" "Bash(tar -tf *)" "Bash(tar -tzf *)")
+if [[ "${1:-}" == "--dry-run" ]]; then
+  prompt+=$'\n\nDRY RUN: do not move or create anything. Print the report as if you had.'
+else
+  tools+=("Bash(mv -n *)" "Bash(mkdir -p *)")
+fi
+
+cd "$HOME"
+{
+  echo "=== $(date) ${1:-}"
+  claude -p "$prompt" \
+    --model sonnet \
+    --permission-mode dontAsk \
+    --allowedTools "${tools[@]}" \
+    --disallowedTools "Bash(rm *)" Write Edit \
+    --max-budget-usd 5 \
+    --no-session-persistence
+} 2>&1 | tee -a "$logdir/$(date +%F).log"
