@@ -3,11 +3,11 @@
 <plist version="1.0">
 <dict>
   <key>Label</key>
-  <string>com.willroper.sort-downloads</string>
+  <string>com.willroper.scurry</string>
   <key>ProgramArguments</key>
   <array>
     <string>/opt/homebrew/bin/python3</string>
-    <string>{{ .chezmoi.homeDir }}/Miscellaneous/sort-downloads/sort_downloads.py</string>
+    <string>{{ .chezmoi.homeDir }}/Miscellaneous/scurry/scurry.py</string>
   </array>
   <!-- Fires at midnight; if the Mac is asleep, runs on next wake. -->
   <key>StartCalendarInterval</key>
@@ -18,6 +18,6 @@
     <integer>0</integer>
   </dict>
   <key>StandardErrorPath</key>
-  <string>{{ .chezmoi.homeDir }}/Library/Logs/sort-downloads/launchd.err</string>
+  <string>{{ .chezmoi.homeDir }}/Library/Logs/scurry/launchd.err</string>
 </dict>
 </plist>

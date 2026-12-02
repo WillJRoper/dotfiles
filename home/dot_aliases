@@ -91,10 +91,10 @@ alias gcl='git clone'
 # ====================== Helper scripts ======================
 
 alias pip-clean='~/scripts/clean_py_project_install.sh'
-# Follow today's Downloads sorter log
-alias sdlog='tail -f ~/Library/Logs/sort-downloads/$(date +%F).log'
-# Run the Downloads sorter by hand (--dry-run to preview)
-alias sort-downloads='~/Miscellaneous/sort-downloads/sort_downloads.py'
+# Follow today's scurry (Downloads filing agents) log
+alias scurrylog='tail -f ~/Library/Logs/scurry/$(date +%F).log'
+# Run scurry by hand (--dry-run to preview)
+alias scurry='~/Miscellaneous/scurry/scurry.py'
 
 
 # ====================== Emacs aliases ======================
