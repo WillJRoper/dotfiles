@@ -108,6 +108,9 @@ return {
     vim.keymap.set('n', '<leader>nH', function()
       require('noice').cmd 'history'
     end, { desc = 'Show noice message history' })
+    vim.keymap.set('n', '<leader>ne', function()
+      require('noice').cmd 'errors'
+    end, { desc = 'Show noice errors' })
     vim.keymap.set('n', '<leader>nd', function()
       require('noice').cmd 'dismiss'
     end, { desc = 'Dismiss all messages' })
