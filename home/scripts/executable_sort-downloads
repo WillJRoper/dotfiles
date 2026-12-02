@@ -1,30 +1,440 @@
-#!/usr/bin/env bash
-# Nightly ~/Downloads triage by Claude (run by launchd at midnight).
-# Usage: sort-downloads [--dry-run]
-# Logs: ~/Library/Logs/sort-downloads/YYYY-MM-DD.log
-set -euo pipefail
+#!/opt/homebrew/bin/python3
+"""Nightly ~/Downloads sorter driven by Claude agents (launchd, midnight).
 
-export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-logdir="$HOME/Library/Logs/sort-downloads"
-mkdir -p "$HOME/Downloads/RemovalCandidates" "$logdir"
+Phases:
+  1. pre-pass (this script): exact duplicates by SHA-256, OS/tool junk
+  2. plan: specialist agents per file type investigate items and propose
+  3. critique: adversarial critics challenge the plan
+  4. defence: the specialists answer each objection (concede or rebut)
+  5. judgement: a judge rules on disputes and unifies folder names
+  6. execute (this script): mkdir + move, never overwriting or deleting
 
-prompt="$(cat "$HOME/.config/sort-downloads/prompt.md")"
-tools=(Read Glob Grep "Bash(ls *)" "Bash(file *)" "Bash(mdls *)" "Bash(stat *)"
-  "Bash(find *)" "Bash(du *)" "Bash(unzip -l *)" "Bash(tar -tf *)" "Bash(tar -tzf *)")
-if [[ "${1:-}" == "--dry-run" ]]; then
-  prompt+=$'\n\nDRY RUN: do not move or create anything. Print the report as if you had.'
-else
-  tools+=("Bash(mv -n *)" "Bash(mkdir -p *)")
-fi
+Agents are read-only. Only this script moves files.
 
-cd "$HOME"
-{
-  echo "=== $(date) ${1:-}"
-  claude -p "$prompt" \
-    --model sonnet \
-    --permission-mode dontAsk \
-    --allowedTools "${tools[@]}" \
-    --disallowedTools "Bash(rm *)" Write Edit \
-    --max-budget-usd 5 \
-    --no-session-persistence
-} 2>&1 | tee -a "$logdir/$(date +%F).log"
+Usage: sort-downloads [--dry-run]
+Logs:  ~/Library/Logs/sort-downloads/  (DATE.log, DATE-debate.json, DATE-moves.tsv)
+"""
+import argparse
+import atexit
+import concurrent.futures as cf
+import datetime as dt
+import filecmp
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import threading
+import time
+from pathlib import Path
+
+HOME = Path.home()
+DL = HOME / "Downloads"
+CAND = DL / "RemovalCandidates"
+CFG = HOME / ".config/sort-downloads"
+LOGDIR = HOME / "Library/Logs/sort-downloads"
+TODAY = dt.date.today().isoformat()
+ROOTS = ["Research", "Reviews", "Teaching", "Talks", "Workshops", "Outreach", "Jobs",
+         "Documents", "Miscellaneous", "Pictures", "Movies", "Music"]
+WORKERS = 4
+PARTIAL = (".crdownload", ".download", ".part", ".tmp")
+JUNK = {".DS_Store", ".localized", "__pycache__", ".ipynb_checkpoints", ".ruff_cache"}
+COPY_RE = re.compile(r" \(\d+\)(\.[^.]*)?$| copy( \d+)?(\.[^.]*)?$")
+KINDS = {
+    "text": "out log txt err py c h cpp hpp f90 sh yml yaml json toml ini cfg md rst csv "
+            "tsv ics ipynb tex bib html xml sql",
+    "documents": "pdf doc docx xls xlsx ppt pptx pages key numbers rtf odt epub",
+    "images": "png jpg jpeg heic gif webp avif tif tiff bmp svg ai psd eps",
+    "media": "mp4 mov m4v avi mkv webm mp3 m4a wav flac aac ogg",
+}
+EXT_KIND = {e: k for k, exts in KINDS.items() for e in exts.split()}
+BATCH = {"images": 12, "media": 15}  # others: 20
+
+# Read-only commands, bare and by absolute path (permission rules match literally).
+# No find/xargs/awk: they can run or delete arbitrary things.
+READ_CMDS = ["ls", "file", "mdls", "stat", "du", "cmp", "shasum", "md5", "unzip -l",
+             "unzip -p", "tar -tf", "tar -tzf", "textutil -convert txt -stdout", "head",
+             "tail", "sort", "wc", "grep", "cut", "ffprobe"]
+TOOLS = ["Read", "Glob", "Grep"] + [f"Bash({p}{c} *)" for c in READ_CMDS
+                                    for p in ("", "/usr/bin/", "/bin/", "/opt/homebrew/bin/")]
+
+STR = {"type": "string"}
+ACTION = {"enum": ["move", "candidate"]}
+MERGE = {"type": "object", "required": ["from", "to", "reason"],
+         "properties": {"from": STR, "to": STR, "reason": STR}}
+PLAN_SCHEMA = {"type": "object", "required": ["decisions"], "properties": {"decisions": {
+    "type": "array", "items": {"type": "object",
+                               "required": ["item", "action", "dest", "confidence", "evidence"],
+                               "properties": {"item": STR, "action": ACTION, "dest": STR,
+                                              "confidence": {"enum": ["high", "medium", "low"]},
+                                              "evidence": STR}}}}}
+CRITIQUE_SCHEMA = {"type": "object", "required": ["objections", "folder_merges"], "properties": {
+    "objections": {"type": "array", "items": {
+        "type": "object", "required": ["item", "proposed_action", "proposed_dest", "argument"],
+        "properties": {"item": STR, "proposed_action": ACTION, "proposed_dest": STR,
+                       "argument": STR}}},
+    "folder_merges": {"type": "array", "items": MERGE}}}
+DEFENCE_SCHEMA = {"type": "object", "required": ["responses"], "properties": {"responses": {
+    "type": "array", "items": {"type": "object", "required": ["item", "verdict", "argument"],
+                               "properties": {"item": STR, "verdict": {"enum": ["concede", "rebut"]},
+                                              "argument": STR}}}}}
+VERDICT_SCHEMA = {"type": "object", "required": ["changes", "folder_merges"], "properties": {
+    "changes": {"type": "array", "items": {
+        "type": "object", "required": ["item", "action", "dest", "reason"],
+        "properties": {"item": STR, "action": ACTION, "dest": STR, "reason": STR}}},
+    "folder_merges": {"type": "array", "items": MERGE}}}
+
+_lock = threading.Lock()
+_cost = [0.0]
+_logfh = None
+
+
+def log(msg):
+    with _lock:
+        print(msg, flush=True)
+        _logfh.write(msg + "\n")
+        _logfh.flush()
+
+
+def tilde(p):
+    return str(p).replace(str(HOME), "~", 1)
+
+
+def norm_dest(d):
+    d = (d or "").strip().rstrip("/")
+    return tilde(d) if d.startswith(str(HOME)) else d
+
+
+def claude(prompt, schema, budget, tag):
+    """One headless, read-only agent run; returns its structured output or None."""
+    cmd = ["claude", "-p", "--model", "sonnet", "--permission-mode", "dontAsk",
+           "--allowedTools", *TOOLS,
+           "--disallowedTools", "Write", "Edit", "Bash(rm *)", "Bash(mv *)",
+           "--json-schema", json.dumps(schema), "--max-budget-usd", str(budget),
+           "--no-session-persistence", "--output-format", "json"]
+    for attempt in range(3):
+        try:
+            r = subprocess.run(cmd, input=prompt, capture_output=True, text=True, cwd=HOME,
+                               timeout=3600)
+            out = json.loads(r.stdout)
+            break
+        except OSError as e:  # e.g. claude auto-updating mid-run: binary briefly invalid
+            log(f"AGENT RETRY [{tag}]: {e}")
+            time.sleep(60)
+        except (subprocess.TimeoutExpired, json.JSONDecodeError) as e:
+            log(f"AGENT FAILED [{tag}]: {type(e).__name__}")
+            return None
+    else:
+        log(f"AGENT FAILED [{tag}]: could not start claude")
+        return None
+    for d in out.get("permission_denials") or []:
+        log(f"DENIED [{tag}]: {(d.get('tool_input') or {}).get('command') or d.get('tool_name')}")
+    with _lock:
+        _cost[0] += out.get("total_cost_usd") or 0
+    if out.get("structured_output") is None:
+        log(f"AGENT FAILED [{tag}]: {out.get('subtype')} {str(out.get('result'))[:200]}")
+    return out.get("structured_output")
+
+
+def parallel(fn, jobs):
+    with cf.ThreadPoolExecutor(WORKERS) as ex:
+        return list(ex.map(fn, jobs))
+
+
+# --- 1. pre-pass ---------------------------------------------------------------------
+
+def collect():
+    cutoff = time.time() - 86400
+    out = []
+    for p in sorted(DL.iterdir()):
+        if p == CAND or p.name.startswith("~$") or p.name.endswith(PARTIAL):
+            continue
+        try:
+            if p.lstat().st_mtime < cutoff:
+                out.append(p)
+        except OSError:
+            pass
+    return out
+
+
+def sha256(p):
+    h = hashlib.sha256()
+    with open(p, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def kind(p):
+    return "bundles" if p.is_dir() else EXT_KIND.get(p.suffix.lower().lstrip("."), "bundles")
+
+
+def prepass(paths):
+    decided = {}
+
+    def cand(p, why):
+        decided[p.name] = dict(item=p.name, action="candidate", dest="", confidence="high",
+                               evidence=why, by="script", kind=kind(p))
+
+    for p in paths:
+        if p.name in JUNK or (p.is_file() and not p.is_symlink() and p.stat().st_size == 0):
+            cand(p, "OS/tool junk or empty file")
+    groups = {}
+    for p in paths:
+        if p.name not in decided and p.is_file() and not p.is_symlink():
+            try:
+                groups.setdefault(sha256(p), []).append(p)
+            except OSError:  # e.g. com.apple.macl-restricted files
+                pass
+    for g in groups.values():
+        keep = min(g, key=lambda p: (bool(COPY_RE.search(p.name)), len(p.name), p.name))
+        for p in g:
+            if p != keep:
+                cand(p, f"identical content to {keep.name}")
+    return decided
+
+
+def folder_map():
+    skip = {"node_modules", "__pycache__", "build", "dist"}
+
+    def subdirs(d):
+        try:
+            return sorted(e for e in d.iterdir() if e.is_dir() and not e.name.startswith(".")
+                          and e.name not in skip and not e.name.endswith(".egg-info"))
+        except OSError:
+            return []
+
+    out = []
+    for r in ROOTS:
+        if (HOME / r).is_dir():
+            out.append(tilde(HOME / r))
+            for d in subdirs(HOME / r):
+                out += [tilde(d)] + [tilde(e) for e in subdirs(d)]
+    return "\n".join(out)
+
+
+def describe(p):
+    st = p.stat()
+    size = "folder" if p.is_dir() else f"{st.st_size} bytes"
+    return f'"{p}"\t{size}\tmodified {dt.date.fromtimestamp(st.st_mtime)}'
+
+
+def table(decisions):
+    return "\n".join(f"{n}\t{d['action']}\t{d['dest']}\t{d['confidence']}\t{d['by']}\t{d['evidence']}"
+                     for n, d in sorted(decisions.items()))
+
+
+# --- 2. plan -------------------------------------------------------------------------
+
+def plan(paths, R, ctx):
+    by_kind = {}
+    for p in paths:
+        by_kind.setdefault(kind(p), []).append(p)
+    jobs = [(k, ps[i:i + BATCH.get(k, 20)]) for k, ps in by_kind.items()
+            for i in range(0, len(ps), BATCH.get(k, 20))]
+
+    def run(job):
+        k, ps = job
+        prompt = (f"{R['rules']}\n\n{R['specialist-' + k]}\n\n{R['planner']}\n\n{ctx}\n\n"
+                  f"## Your items (path, size, modified)\n" + "\n".join(map(describe, ps)))
+        return k, ps, (claude(prompt, PLAN_SCHEMA, 3, f"plan:{k}") or {}).get("decisions", [])
+
+    decisions = {}
+    for _ in range(2):  # second pass retries items an agent skipped
+        for k, ps, ds in parallel(run, jobs):
+            names = {p.name for p in ps}
+            for d in ds:
+                n = Path(d["item"]).name
+                if n in names:
+                    decisions[n] = {**d, "item": n, "dest": norm_dest(d["dest"]),
+                                    "kind": k, "by": f"{k} specialist"}
+        jobs = [(k, [p for p in ps if p.name not in decisions]) for k, ps in jobs]
+        jobs = [j for j in jobs if j[1]]
+        if not jobs:
+            break
+    return decisions
+
+
+# --- 3-5. debate ---------------------------------------------------------------------
+
+AREAS = {"research": "~/Research, ~/Reviews, ~/Teaching, ~/Talks, ~/Workshops",
+         "projects": "~/Outreach, ~/Miscellaneous, ~/Jobs",
+         "personal": "~/Documents, ~/Pictures, ~/Movies, ~/Music, and RemovalCandidates"}
+
+
+def debate(decisions, R, ctx):
+    areas = AREAS if len(decisions) > 100 else {"all": "every destination"}
+
+    def critic(area):
+        prompt = (f"{R['rules']}\n\n{R['critic']}\n\nYour area: items proposed for {areas[area]}, "
+                  f"plus any item anywhere that you think belongs in your area.\n\n{ctx}\n\n"
+                  f"## Proposed plan (item, action, destination, confidence, decided by, evidence)\n"
+                  f"{table(decisions)}")
+        return claude(prompt, CRITIQUE_SCHEMA, 5, f"critic:{area}") or {}
+
+    objections, merges = {}, []
+    for res in parallel(critic, list(areas)):
+        for o in res.get("objections", []):
+            n = Path(o["item"]).name
+            if n in decisions:
+                objections.setdefault(n, []).append(
+                    {**o, "proposed_dest": norm_dest(o["proposed_dest"])})
+        merges += res.get("folder_merges", [])
+
+    # Each specialist answers the objections to its own decisions.
+    by_kind = {}
+    for n in objections:
+        by_kind.setdefault(decisions[n]["kind"], []).append(n)
+    jobs = [(k, ns[i:i + 25]) for k, ns in by_kind.items() for i in range(0, len(ns), 25)]
+
+    def defend(job):
+        k, ns = job
+        cases = "\n\n".join(
+            f'### "{DL / n}"\nYour decision: {decisions[n]["action"]} -> {decisions[n]["dest"]} '
+            f'({decisions[n]["evidence"]})\n' +
+            "\n".join(f'Objection: {o["proposed_action"]} -> {o["proposed_dest"]}: {o["argument"]}'
+                      for o in objections[n]) for n in ns)
+        prompt = (f"{R['rules']}\n\n{R['specialist-' + k]}\n\n{R['defender']}\n\n{ctx}\n\n"
+                  f"## Objections to answer\n{cases}")
+        return (claude(prompt, DEFENCE_SCHEMA, 3, f"defend:{k}") or {}).get("responses", [])
+
+    defences = {}
+    for rs in parallel(defend, jobs):
+        for r in rs:
+            defences[Path(r["item"]).name] = r
+
+    verdict = {"changes": [], "folder_merges": []}
+    if objections or merges:
+        cases = "\n\n".join(
+            f"### {n}\nOriginal: {d['action']} -> {d['dest']} ({d['evidence']})\n" +
+            "\n".join(f'Critic: {o["proposed_action"]} -> {o["proposed_dest"]}: {o["argument"]}'
+                      for o in objections[n]) +
+            (f"\nDefender {defences[n]['verdict']}s: {defences[n]['argument']}"
+             if n in defences else "\nDefender: no reply")
+            for n, d in sorted(decisions.items()) if n in objections)
+        proposed = "\n".join(f'{m["from"]} -> {m["to"]}: {m["reason"]}' for m in merges)
+        prompt = (f"{R['rules']}\n\n{R['judge']}\n\n{ctx}\n\n"
+                  f"## Full plan (item, action, destination, confidence, decided by, evidence)\n"
+                  f"{table(decisions)}\n\n## Disputes\n{cases}\n\n"
+                  f"## Folder merges proposed by critics\n{proposed}")
+        verdict = claude(prompt, VERDICT_SCHEMA, 5, "judge") or verdict
+    return objections, defences, merges, verdict
+
+
+def apply_verdict(decisions, verdict):
+    for c in verdict.get("changes", []):
+        n = Path(c["item"]).name
+        if n in decisions:
+            d = decisions[n]
+            d["evidence"] += f" [judge, was {d['action']} -> {d['dest']}: {c['reason']}]"
+            d.update(action=c["action"], dest=norm_dest(c["dest"]), by="judge")
+    merges = sorted(verdict.get("folder_merges", []), key=lambda m: -len(norm_dest(m["from"])))
+    for d in decisions.values():
+        for m in merges:
+            f, t = norm_dest(m["from"]), norm_dest(m["to"])
+            if d["dest"] == f or d["dest"].startswith(f + "/"):
+                d["dest"] = t + d["dest"][len(f):]
+                break
+
+
+# --- 6. execute ----------------------------------------------------------------------
+
+def allowed_dir(dest):
+    p = Path(os.path.normpath(os.path.expanduser(dest)))
+    return p if any(p == HOME / r or HOME / r in p.parents for r in ROOTS) else None
+
+
+def execute(decisions, dry):
+    moves = LOGDIR / f"{TODAY}-moves.tsv"
+    for n, d in sorted(decisions.items(), key=lambda kv: (kv[1]["action"], kv[1]["dest"], kv[0])):
+        src = DL / n
+        if not src.exists() and not src.is_symlink():
+            continue
+        dst = CAND if d["action"] == "candidate" else allowed_dir(d["dest"])
+        if dst is None:
+            log(f"UNDECIDED {n} | destination outside allowed roots: {d['dest']}")
+            continue
+        tgt = dst / n
+        try:
+            same = tgt.exists() and src.is_file() and tgt.is_file() and filecmp.cmp(src, tgt, shallow=False)
+        except OSError as e:
+            log(f"UNDECIDED {n} | unreadable ({e.strerror}); handle by hand")
+            continue
+        if same:
+            d["evidence"] += f" [identical copy already in {tilde(dst)}]"
+            dst, tgt = CAND, CAND / n
+        if tgt.exists():
+            tgt = dst / f"{Path(n).stem} (from Downloads {TODAY}){Path(n).suffix}"
+        if tgt.exists():
+            log(f"UNDECIDED {n} | name clash at {tilde(tgt)}")
+            continue
+        verb = "CANDIDATE" if dst == CAND else "MOVED"
+        if not dry:
+            try:
+                dst.mkdir(parents=True, exist_ok=True)
+                shutil.move(src, tgt)
+            except OSError as e:
+                log(f"UNDECIDED {n} | move failed ({e.strerror})")
+                continue
+            with open(moves, "a") as f:
+                f.write(f"{src}\t{tgt}\n")
+        log(f"{verb} {n} -> {tilde(tgt.parent)} | {d['confidence']} | {d['by']} | {d['evidence']}")
+
+
+def main():
+    global _logfh
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--dry-run", action="store_true", help="plan and debate, move nothing")
+    args = ap.parse_args()
+
+    os.environ["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+    # Long-lived token from `claude setup-token` (interactive logins expire).
+    tok = subprocess.run(["security", "find-generic-password", "-s", "claude-sort-downloads", "-w"],
+                         capture_output=True, text=True)
+    if tok.returncode == 0:
+        os.environ["CLAUDE_CODE_OAUTH_TOKEN"] = tok.stdout.strip()
+
+    LOGDIR.mkdir(parents=True, exist_ok=True)
+    CAND.mkdir(exist_ok=True)
+    _logfh = open(LOGDIR / f"{TODAY}.log", "a")
+    paths = collect()
+
+    def record_cost():  # runs even if the pipeline crashes; date, mode, items, est. USD
+        with open(LOGDIR / "costs.tsv", "a") as f:
+            f.write(f"{dt.datetime.now():%F %T}\t{'dry' if args.dry_run else 'real'}\t"
+                    f"{len(paths)}\t{_cost[0]:.2f}\n")
+    atexit.register(record_cost)
+    log(f"=== {dt.datetime.now():%F %T} {'DRY RUN ' if args.dry_run else ''}{len(paths)} items")
+    if not paths:
+        return
+
+    R = {"rules": (CFG / "rules.md").read_text()}
+    parts = re.split(r"^## (\S+)\s*$", (CFG / "roles.md").read_text(), flags=re.M)
+    R.update({parts[i]: parts[i + 1].strip() for i in range(1, len(parts), 2)})
+    ctx = f"## Existing folders\n{folder_map()}"
+
+    decisions = prepass(paths)
+    decisions.update(plan([p for p in paths if p.name not in decisions], R, ctx))
+    for p in paths:
+        if p.name not in decisions:
+            log(f"UNDECIDED {p.name} | no agent returned a decision; retried next run")
+    objections, defences, merges, verdict = debate(decisions, R, ctx)
+    for n in sorted(objections):
+        reply = defences.get(n, {}).get("verdict", "no reply")
+        log(f"DEBATE {n} | {decisions[n]['action']} -> {decisions[n]['dest']} | "
+            f"{len(objections[n])} objection(s), defender: {reply}")
+    before = json.loads(json.dumps(decisions))
+    apply_verdict(decisions, verdict)
+    (LOGDIR / f"{TODAY}-debate.json").write_text(json.dumps(
+        {"plan": before, "objections": objections, "defences": defences,
+         "proposed_merges": merges, "verdict": verdict, "final": decisions}, indent=1))
+    execute(decisions, args.dry_run)
+    log(f"=== done, ~${_cost[0]:.2f} of usage, {len(objections)} disputed, "
+        f"{len(verdict.get('changes', []))} changed by judge, "
+        f"{len(verdict.get('folder_merges', []))} folder merges")
+
+
+if __name__ == "__main__":
+    main()

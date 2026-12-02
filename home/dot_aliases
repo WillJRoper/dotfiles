@@ -91,6 +91,8 @@ alias gcl='git clone'
 # ====================== Helper scripts ======================
 
 alias pip-clean='~/scripts/clean_py_project_install.sh'
+# Follow today's Downloads sorter log
+alias sdlog='tail -f ~/Library/Logs/sort-downloads/$(date +%F).log'
 
 
 # ====================== Emacs aliases ======================
