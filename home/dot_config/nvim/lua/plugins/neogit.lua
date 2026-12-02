@@ -37,6 +37,17 @@ return {
   config = function()
     local neogit = require 'neogit'
 
+    -- Neogit can retain an unloaded COMMIT_EDITMSG buffer and fail when reusing it.
+    local Buffer = require 'neogit.lib.buffer'
+    local from_name = Buffer.from_name
+    Buffer.from_name = function(name)
+      local bufnr = vim.fn.bufnr(name)
+      if bufnr ~= -1 and not vim.api.nvim_buf_is_loaded(bufnr) then
+        vim.api.nvim_buf_delete(bufnr, { force = true })
+      end
+      return from_name(name)
+    end
+
     -- Function to prompt saving unsaved buffers individually
     local function prompt_save_buffers()
       for _, buf in ipairs(vim.api.nvim_list_bufs()) do
