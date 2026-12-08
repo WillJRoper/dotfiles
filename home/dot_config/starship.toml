@@ -1,3 +1,5 @@
+command_timeout = 1000
+
 format = """
 [░▒▓](#a3aed2)\
 $os\
@@ -19,7 +21,7 @@ $openstack\
 $memory_usage\
 $jobs\
 [](fg:#212736)$fill\
-[](fg:#212736)$cmd_duration(bg:#212736 fg:#212736)\
+[](fg:#212736)$cmd_duration\
 [](fg:#394260 bg:#212736)$time[](fg:#a3aed2 bg:#394260)\n$character"""
 
 [fill]
