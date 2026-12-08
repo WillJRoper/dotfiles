@@ -118,7 +118,13 @@
     "filt",
     "outpath",
     "openmp",
-    "redshifted"
+    "redshifted",
+    "pytest",
+    "nbmake",
+    "ipynb",
+    "Minimising",
+    "multipoles",
+    "isotropically"
   ],
   "ignorePaths": [
     "node_modules/**",

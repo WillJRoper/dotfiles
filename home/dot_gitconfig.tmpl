@@ -34,3 +34,12 @@
 
 [init]
 	defaultBranch = main
+{{- with lookPath "gh" }}
+
+[credential "https://github.com"]
+	helper =
+	helper = !{{ . }} auth git-credential
+[credential "https://gist.github.com"]
+	helper =
+	helper = !{{ . }} auth git-credential
+{{- end }}
